@@ -1,7 +1,7 @@
 import { Buffer } from 'node:buffer';
 import { Readable } from 'node:stream';
 import { type Mode } from 'node:fs';
-import { type ProcessPromise } from './core.js';
+import { ProcessPromise } from './core.js';
 import { type Duration } from './util.js';
 import { type RequestInfo, type RequestInit, minimist } from './vendor.js';
 export { versions } from './versions.js';

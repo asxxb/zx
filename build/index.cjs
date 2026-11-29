@@ -104,36 +104,282 @@ var responseToReadable = (response, rs) => {
   var _a;
   const reader = (_a = response.body) == null ? void 0 : _a.getReader();
   if (!reader) {
+    rs._read = import_util.noop;
     rs.push(null);
     return rs;
   }
   rs._read = () => __async(null, null, function* () {
-    const result = yield reader.read();
-    rs.push(result.done ? null : import_node_buffer.Buffer.from(result.value));
+    try {
+      const result = yield reader.read();
+      rs.push(result.done ? null : import_node_buffer.Buffer.from(result.value));
+    } catch (err) {
+      rs.destroy(err);
+    }
   });
+  rs._destroy = (err, cb) => {
+    reader.cancel(err).then(
+      () => cb(err),
+      () => cb(err)
+    );
+  };
   return rs;
+};
+var createFetchAbortController = (signal) => {
+  const ac = new AbortController();
+  let cleanup = import_util.noop;
+  if (signal) {
+    if (signal.aborted) ac.abort(signal.reason);
+    else {
+      const onAbort = () => ac.abort(signal.reason);
+      signal.addEventListener("abort", onAbort, { once: true });
+      cleanup = () => signal.removeEventListener("abort", onAbort);
+    }
+  }
+  return { ac, cleanup };
+};
+var rawStreams = /* @__PURE__ */ new WeakMap();
+var abortProcess = (proc, err) => {
+  var _a, _b;
+  if (proc.stage === "fulfilled" || proc.stage === "rejected") return;
+  if (proc.signal === proc.ac.signal) {
+    proc.ac.abort(err);
+    proc.run();
+    if (!proc.child && proc.stage === "running") {
+      const abortErr = Object.assign(new Error("The operation was aborted"), {
+        name: "AbortError",
+        code: "ABORT_ERR",
+        cause: err
+      });
+      (_a = proc.break) == null ? void 0 : _a.call(proc, null, null, abortErr);
+    }
+  } else {
+    ;
+    (_b = proc.break) == null ? void 0 : _b.call(proc, null, null, err);
+  }
+};
+var propagateStreamError = (dest, err) => {
+  var _a, _b, _c;
+  if (dest instanceof import_core.ProcessPromise) {
+    abortProcess(dest, err);
+    return;
+  }
+  const raw = (_a = rawStreams.get(dest)) != null ? _a : dest;
+  if (!raw || raw === import_node_process.default.stdout || raw === import_node_process.default.stderr || raw.destroyed)
+    return;
+  if (typeof raw.destroy === "function" && ((_b = raw.listenerCount) == null ? void 0 : _b.call(raw, "error")) > 0) {
+    raw.destroy(err);
+  } else {
+    (_c = raw.destroy) == null ? void 0 : _c.call(raw);
+  }
+};
+var unpipeTarget = (s, raw) => {
+  var _a, _b;
+  if (raw instanceof import_core.ProcessPromise) {
+    ;
+    (_b = (_a = raw._stdin) == null ? void 0 : _a.emit) == null ? void 0 : _b.call(_a, "unpipe", s, { hasUnpiped: false });
+  }
+};
+var wrapFetchStream = (stream, rs) => {
+  if (!stream || typeof stream.pipe !== "function" || stream === import_node_process.default.stdout || stream === import_node_process.default.stderr) {
+    return stream;
+  }
+  const s = stream;
+  const targets = /* @__PURE__ */ new Map();
+  const isReadable = typeof s.read === "function";
+  let writableDone = Boolean(s.writableFinished);
+  let readableDone = !isReadable || Boolean(s.readableEnded);
+  let lastErr;
+  let errored = false;
+  let cleaned = false;
+  let restoreHooks;
+  const cleanup = (normal = false) => {
+    var _a, _b, _c, _d, _e, _f, _g;
+    if (cleaned) return;
+    cleaned = true;
+    (_a = s.off) == null ? void 0 : _a.call(s, "error", forwardError);
+    (_b = s.off) == null ? void 0 : _b.call(s, "close", onClose);
+    (_c = s.off) == null ? void 0 : _c.call(s, "finish", onFinish);
+    (_d = s.off) == null ? void 0 : _d.call(s, "end", onEnd);
+    (_e = s.off) == null ? void 0 : _e.call(s, "unpipe", onUnpipe);
+    (_f = rs.off) == null ? void 0 : _f.call(rs, "close", onRsClose);
+    restoreHooks == null ? void 0 : restoreHooks();
+    restoreHooks = void 0;
+    if (!normal) (_g = rs.unpipe) == null ? void 0 : _g.call(rs, s);
+    if (!rs.destroyed) rs.destroy();
+    if (!normal && !errored && isReadable && !readableDone && !s.readableEnded && targets.size > 0) {
+      const err = s.errored || new Error("Stream destroyed prematurely");
+      for (const target of targets.values()) propagateStreamError(target, err);
+    }
+    if (!normal) {
+      for (const raw of targets.keys()) {
+        origUnpipe == null ? void 0 : origUnpipe.call(s, raw);
+        unpipeTarget(s, raw);
+      }
+    }
+    targets.clear();
+  };
+  const forwardError = (err) => {
+    if (errored) return;
+    errored = true;
+    lastErr = err;
+    for (const target of targets.values()) propagateStreamError(target, err);
+    cleanup(false);
+  };
+  const onClose = () => cleanup(false);
+  const onFinish = () => {
+    writableDone = true;
+    if (readableDone || isReadable && s.readableEnded) cleanup(true);
+  };
+  const onEnd = () => {
+    readableDone = true;
+    if (writableDone) cleanup(true);
+  };
+  const onUnpipe = () => {
+    if (s.destroyed && !targets.size) cleanup(false);
+  };
+  const onRsClose = () => {
+    if (s.destroyed && !targets.size) cleanup(false);
+  };
+  s.once("close", onClose);
+  s.once("finish", onFinish);
+  if (isReadable) s.once("end", onEnd);
+  s.on("unpipe", onUnpipe);
+  rs.once("close", onRsClose);
+  const origPipe = s.pipe;
+  const origUnpipe = s.unpipe;
+  const origDestroy = s.destroy;
+  const pipeOverride = function(dest, ...args) {
+    var _a;
+    const raw = (_a = rawStreams.get(dest)) != null ? _a : dest;
+    const next = origPipe.apply(s, [raw, ...args]);
+    const wrapped = next instanceof import_core.ProcessPromise ? next : wrapFetchStream(next, rs);
+    if (!targets.size) s.on("error", forwardError);
+    targets.set(raw, wrapped);
+    if (errored) propagateStreamError(wrapped, lastErr);
+    return wrapped;
+  };
+  const unpipeOverride = function(dest) {
+    var _a, _b, _c;
+    if (dest === void 0) {
+      const prev = [...targets.keys()];
+      targets.clear();
+      (_a = s.off) == null ? void 0 : _a.call(s, "error", forwardError);
+      const res2 = origUnpipe.apply(s, []);
+      for (const raw2 of prev) unpipeTarget(s, raw2);
+      return res2;
+    }
+    const raw = (_b = rawStreams.get(dest)) != null ? _b : dest;
+    targets.delete(raw);
+    if (!targets.size) (_c = s.off) == null ? void 0 : _c.call(s, "error", forwardError);
+    const res = origUnpipe.apply(s, [raw]);
+    unpipeTarget(s, raw);
+    return res;
+  };
+  const destroyOverride = function(...args) {
+    const wasDestroyed = s.destroyed;
+    const res = origDestroy.apply(s, args);
+    if (wasDestroyed || !args[0] || !targets.size) cleanup(false);
+    return res;
+  };
+  const canWrapDestroy = typeof origDestroy === "function";
+  if (Object.isExtensible(s)) {
+    const pipeDesc = Object.getOwnPropertyDescriptor(s, "pipe");
+    const unpipeDesc = Object.getOwnPropertyDescriptor(s, "unpipe");
+    const destroyDesc = canWrapDestroy ? Object.getOwnPropertyDescriptor(s, "destroy") : void 0;
+    if ((!pipeDesc || pipeDesc.configurable) && (!unpipeDesc || unpipeDesc.configurable) && (!canWrapDestroy || !destroyDesc || destroyDesc.configurable)) {
+      const descriptors = {
+        pipe: { value: pipeOverride, configurable: true, writable: true },
+        unpipe: { value: unpipeOverride, configurable: true, writable: true }
+      };
+      if (canWrapDestroy) {
+        descriptors.destroy = {
+          value: destroyOverride,
+          configurable: true,
+          writable: true
+        };
+      }
+      Object.defineProperties(s, descriptors);
+      restoreHooks = () => {
+        if (s.pipe === pipeOverride) {
+          if (pipeDesc) Object.defineProperty(s, "pipe", pipeDesc);
+          else delete s.pipe;
+        }
+        if (s.unpipe === unpipeOverride) {
+          if (unpipeDesc) Object.defineProperty(s, "unpipe", unpipeDesc);
+          else delete s.unpipe;
+        }
+        if (canWrapDestroy && s.destroy === destroyOverride) {
+          if (destroyDesc) Object.defineProperty(s, "destroy", destroyDesc);
+          else delete s.destroy;
+        }
+      };
+      return stream;
+    }
+  }
+  const overrides = {
+    pipe: pipeOverride,
+    unpipe: unpipeOverride
+  };
+  if (canWrapDestroy) overrides.destroy = destroyOverride;
+  const proxy = (0, import_util.proxyOverride)(s, overrides);
+  rawStreams.set(proxy, s);
+  return proxy;
 };
 function fetch(url, init) {
   import_core.$.log({ kind: "fetch", url, init, verbose: !import_core.$.quiet && import_core.$.verbose });
   const p = (0, import_vendor.nodeFetch)(url, init);
   return Object.assign(p, {
     pipe(dest, ...args) {
+      var _a;
       const rs = new import_node_stream.Readable();
-      const _dest = (0, import_util.isStringLiteral)(dest, ...args) ? (0, import_core.$)({
-        halt: true,
-        signal: init == null ? void 0 : init.signal
-      })(dest, ...args) : dest;
-      p.then(
-        (r) => {
-          var _a;
-          return responseToReadable(r, rs).pipe((_a = _dest.run) == null ? void 0 : _a.call(_dest));
-        },
-        (err) => {
-          var _a;
-          return (_a = _dest.abort) == null ? void 0 : _a.call(_dest, err);
+      let cleanupSignal = import_util.noop;
+      let _dest;
+      if ((0, import_util.isStringLiteral)(dest, ...args)) {
+        const ctrl = createFetchAbortController(init == null ? void 0 : init.signal);
+        cleanupSignal = ctrl.cleanup;
+        _dest = (0, import_core.$)({
+          halt: true,
+          ac: ctrl.ac
+        })(dest, ...args);
+      } else {
+        _dest = dest;
+      }
+      const isP = _dest instanceof import_core.ProcessPromise;
+      const rawDest = isP ? _dest : (_a = rawStreams.get(_dest)) != null ? _a : _dest;
+      const outDest = isP ? _dest : wrapFetchStream(rawDest, rs);
+      const abort = (err) => {
+        if (!rs.destroyed) rs.destroy();
+        propagateStreamError(outDest, err);
+      };
+      if (isP) {
+        _dest.finally(() => {
+          cleanupSignal();
+          cleanupSignal = import_util.noop;
+          if (!rs.destroyed) rs.destroy();
+        }).catch(import_util.noop);
+      }
+      rs.on("error", abort);
+      p.then((r) => {
+        var _a2, _b, _c, _d, _e, _f;
+        if (rs.destroyed) {
+          (_b = (_a2 = r.body) == null ? void 0 : _a2.cancel) == null ? void 0 : _b.call(_a2).catch(import_util.noop);
+          return;
         }
-      );
-      return _dest;
+        if (isP) {
+          if (_dest.stage === "fulfilled" || _dest.stage === "rejected") {
+            (_d = (_c = r.body) == null ? void 0 : _c.cancel) == null ? void 0 : _d.call(_c).catch(import_util.noop);
+            return;
+          }
+          responseToReadable(r, rs).pipe(_dest.run());
+          return;
+        }
+        if ((rawDest == null ? void 0 : rawDest.writableEnded) || (rawDest == null ? void 0 : rawDest.destroyed)) {
+          (_f = (_e = r.body) == null ? void 0 : _e.cancel) == null ? void 0 : _f.call(_e).catch(import_util.noop);
+          return;
+        }
+        responseToReadable(r, rs).pipe(rawDest);
+      }, abort);
+      return outDest;
     }
   });
 }
